@@ -1,4 +1,18 @@
-# NYC Income Mixing — Methodology & Analysis Code
+# NYC Income Mixing
+
+Which New York City venues draw visitors from a wider range of estimated incomes than their neighborhood context would predict? This independent research project examines eight months of aggregate venue visits, from December 2025 through July 2026.
+
+The analysis estimates the income composition of each venue's monthly visitors using the income characteristics of their home Census block groups. It uses a random forest with buffered spatial cross-validation to estimate expected diversity, a spatial-block bootstrap to check model stability, and pooled monthly estimates to assess persistence. The measure describes monthly visitor composition. Questions about simultaneous presence, social interaction, and causal effects require different data or research designs.
+
+- [Pipeline and script guide](#repo-structure)
+- [Data sources and access](#data-sources-not-included-in-this-repo)
+- [Validation checks](#validation-checks-already-run)
+- [Known limitations](#known-limitations)
+
+The repository includes analysis code and selected derived outputs. A full rerun requires separate access to the underlying vendor inputs.
+
+## Detailed methodology
+
 
 This repo contains the analysis pipeline behind a data investigation into where New Yorkers
 of different income levels show up in the same commercial and public space, and where they
