@@ -4,144 +4,380 @@ Which New York City venues draw visitors from a wider range of estimated incomes
 
 The analysis estimates the income composition of each venue's monthly visitors using the income characteristics of their home Census block groups. It uses a random forest with buffered spatial cross-validation to estimate expected diversity, a spatial-block bootstrap to check model stability, and pooled monthly estimates to assess persistence. The measure describes monthly visitor composition. Questions about simultaneous presence, social interaction, and causal effects require different data or research designs.
 
-- [Pipeline and script guide](#repo-structure)
-- [Data sources and access](#data-sources-not-included-in-this-repo)
-- [Validation checks](#validation-checks-already-run)
-- [Known limitations](#known-limitations)
+**[Explore the NYC Income Mixing dashboard on Hugging Face](https://huggingface.co/spaces/mdieg/nyc-inc-mixing)**
 
-The repository includes analysis code and selected derived outputs. A full rerun requires separate access to the underlying vendor inputs.
+[Current workflow](#current-workflow) · [Data sources](#data-sources-not-included-in-this-repo) · [Known limitations](#known-limitations) · [Methodology changelog](#methodology-changelog)
 
-## Detailed methodology
+The repository includes analysis code and selected derived outputs. A full rerun requires separate access to the vendor inputs described below.
 
+## Current workflow
 
-This repo contains the analysis pipeline behind a data investigation into where New Yorkers
-of different income levels show up in the same commercial and public space, and where they
-don't. It's published for transparency and reproducibility alongside the reporting, not as a
-general-purpose tool — see **What's not here** below before assuming any input file is included.
+The production pipeline covers December 2025 through July 2026. Use a shared `DATA_DIR` and `OUTPUT_DIR` across periods so the cross-month scripts can find all eight months.
 
-**Scope**: this is a study of commercial and secular public space — restaurants, bars, parks,
-gyms, retail, and similar venues that show up in mobile-location visit data. Congregations
-(churches, synagogues, mosques), K-12 schools, health care facilities, and shelters are outside
-what the underlying data can see: the vendor filters these categories out entirely before the
-data reaches this pipeline (see **Known limitations** below). That means this project can speak
-to where income groups' visit patterns overlap in commercial and recreational life, but says
-nothing one way or the other about that overlap (or its absence) in the institutions — schools,
-congregations, clinics — that a lot of "third place"/social infrastructure theory treats as
-central.
+1. **Build venue features for each month.** Run [`geocode_venues_to_cbg.py`](geocode_venues_to_cbg.py) and the matching monthly `build_features_*.py` script ([July example](build_features_2026_07.py)). Venue coordinates determine the Census block group used for neighborhood features. Visitor devices' home block groups inform the outcome. The score is normalized Shannon entropy across five estimated income quintiles. A venue-month needs at least 50 income-known devices to enter the model.
+2. **Fit and validate each month.** Run the corresponding `fit_mixing_model_*.py` script ([July example](fit_mixing_model_2026_07.py)). The device-count-weighted random forest uses five folds grouped into roughly 2,000-foot grid cells, with a 1,500-foot buffer excluding nearby training venues. Observed-minus-expected residuals are standardized within borough and the top and bottom 0.5% are flagged as candidates. Model-refit stability uses `stability_pct_spatialblock`, based on 20 grid-cell bootstrap replicates. The row bootstrap remains a diagnostic. A separate 500-draw visitor-sampling check holds each venue's out-of-fold prediction fixed. The available `fit_balance_model_*.py` scripts check sensitivity to an alternate score.
+3. **Estimate uncertainty and temporal dependence.** Run [`estimate_model_prediction_variance.py`](estimate_model_prediction_variance.py) for each month. Once all monthly feature files exist, run [`estimate_overdispersion.py`](estimate_overdispersion.py), then [`estimate_visitor_sampling_variance_dm.py`](estimate_visitor_sampling_variance_dm.py) for each month. With all monthly model outputs and both variance components available, run [`estimate_temporal_dependence.py`](estimate_temporal_dependence.py) across all eight periods.
+4. **Consolidate venue records and estimate persistence.** Run [`consolidate_fragments.py`](consolidate_fragments.py), which calls the pooling logic in [`pool_persistence.py`](pool_persistence.py). The primary analysis pools eligible monthly residuals with REML and Hartung–Knapp inference, using both variance components and a GLS lag-one temporal adjustment. Benjamini–Hochberg correction is applied across venues with at least two usable months. The primary adjusted value is `q_bh_hk`.
+5. **Prepare outputs.** Run [`presence_bookkeeping.py`](presence_bookkeeping.py) after consolidation to track venue-month eligibility. [`export_streamlit_data.py`](export_streamlit_data.py) prepares dashboard tables. The [annotated notebook](income_mixing_model.ipynb) illustrates the single-period analysis.
 
-**What this data can and can't say.** Four claims nest inside each other here, and this project
-only makes the first:
+## Data sources (not included in this repo)
 
-1. **Persistent compositional diversity** -- a venue's monthly visitor base draws from a wider
-   (or narrower) range of incomes than its neighborhood alone would predict, and that pattern
-   repeats across independently-rebuilt months. This is what `income_mixing_score` and every
-   downstream number in this repo measures, and it's the only claim this project makes.
-2. **Cross-income co-presence** (different income groups physically in the same place at the
-   same time, not just the same month) would need visit-level time-of-day data this pipeline
-   does not have. Not claimed anywhere in this repo or its reporting.
-3. **Meaningful social interaction** isn't recoverable from mobile-location data under any
-   analysis, however the model is built. Not claimed, and not implied by the word "mixing" as
-   used here -- it is this project's technical shorthand for compositional diversity (the same
-   way a "diversity index" doesn't imply the index itself socializes), not a description of
-   visitor behavior.
-4. **The venue itself causes the mixing it shows** would need a causal design (a natural
-   experiment, a before/after, a matched comparison), not the cross-sectional model this repo
-   fits. Not claimed.
+- **Mobile location / visit data**: an anonymized, aggregated mobility panel (visit-level
+  records matched to POIs via Placekey, with each device's home location generalized to a
+  Census block group). The panel is Veraset's mobile-location product, accessed through a
+  Dewey Data subscription. Dewey's subscriber terms permit publishing "summary insights
+  derived from the Licensed Data" while restricting redistribution of the raw data itself,
+  with a required acknowledgment for any derived publication -- credited here to Dewey Data
+  and Veraset accordingly. POI category/name/Placekey metadata is SafeGraph's, joined in by
+  Veraset, and warrants its own separate attribution. *[Note for repo maintainer: this
+  reflects Dewey's and Veraset's public terms pages, not a lawyer's review of the actual
+  signed agreement -- confirm against your own order terms (or ask Dewey directly) before
+  this goes public.]*
+- **POI metadata**: Placekey-linked venue attributes (name, category, brand, lat/long).
+- **Census block-group boundaries**: `tl_2025_36_bg` (2025 TIGER/Line block-group shapefile for
+  NY State), public data from the Census Bureau. Each venue's own block group is assigned by
+  spatially joining its lat/long to this shapefile (`geocode_venues_to_cbg.py`) — a venue's
+  borough, neighborhood income, and race context all come from where the venue itself sits,
+  not from where its visitors happen to live.
+- **Census ACS estimates**: block-group-level income and race/ethnicity tables (variable codes
+  like `SE_A14001B_*` and `SE_A04001_*` come from a Social Explorer ACS extract). The
+  cumulative household-income-bracket table (`SE_A14001B_*`) is used to build `income_proxy_v2`
+  instead of the single median-income variable (`SE_A14006_001`), which is suppressed for
+  ~20% of NYC block groups, non-randomly by borough — see the notebook for the full rationale.
+- **MTA subway stations**: `MTA_Subway_Stations.csv`, public data from data.ny.gov / the MTA.
+- **NYC public library locations**: `NYC_Library_Locations.csv`, public data from NYC Open Data
+  (the combined NYPL/Brooklyn Public Library/Queens Public Library point file), used only for
+  the category spot-check in `verify_library_categories.py` -- not a model input.
 
-Every score, residual, z-score, and pooled estimate produced by the scripts below is tier 1 only.
-Any writeup built from this repo's output should be too.
+None of the raw or lightly-transformed vendor mobility data is included or should be added to
+this repo. Before publishing, confirm the vendor's license actually permits sharing the
+derived, venue-level outputs (placekey, scores, residuals) that these scripts produce — some
+data licenses restrict redistribution even of aggregated results.
 
-## What the model does
+## What's not here
 
-For roughly 26,000-30,000 actively-visited NYC establishments per month, each venue gets an
-`income_mixing_score` (and a related `balance_score`) built from anonymized, aggregated
-mobile-location data: how evenly a venue's visitors are spread across income quintiles,
-estimated from each visitor device's home Census block group. A venue in a naturally
-income-diverse neighborhood will look "mixed" for purely geographic reasons, so the real
-question isn't the raw score, it's the residual: given a venue's borough, neighborhood income,
-race composition, local commercial density, subway access, and proximity to tourist/cultural
-draws, is it *more or less* mixed than that context predicts?
+- Raw or per-device visit records. `build_features_*.py` and the notebook expect an
+  already-aggregated `analysis_pois_2026_0X_slim.csv` (venue-level, including each venue's own
+  lat/long), the FULL (non-slim) `analysis_pois_2026_0X.csv` export of the same month (used only
+  for its venue-level `q1_devices`..`q5_devices` columns, which the slim export drops -- this is
+  still a venue-level aggregate, not a device-level table, just a wider one), and a
+  `cbg_geoid_2026_0X.csv` (venue -> its own geographic Census block group, produced by
+  `geocode_venues_to_cbg.py` from a spatial join against the TIGER/Line block-group shapefile --
+  never derived from visitors' home locations; an earlier `cbg_lookup_2026_0X.csv`, the
+  visitor-derived version this replaced, is obsolete and should not be reintroduced -- see Known
+  limitations).
+- The raw ACS extract and MTA station file — public data, but not redistributed here; fetch
+  your own copies (see Data sources) and point `DATA_DIR` at them.
+- Any file path specific to one machine. Every script reads its paths from environment
+  variables with sensible defaults, never a hardcoded absolute path -- most read `DATA_DIR`/
+  `OUTPUT_DIR` (defaulting to `./data`/`./output`); the scripts that need every month's output at
+  once (`pool_persistence.py`, `consolidate_fragments.py`, `presence_bookkeeping.py`,
+  `geo_temporal_holdout_validation.py`, `sensitivity_fragments.py`,
+  `sensitivity_eligibility_floor.py`) read `OUTPUT_DIR`/`DATA_DIR` too, on the assumption that
+  each month's `build_features_2026_0X.py`/`fit_mixing_model_2026_0X.py` run was pointed at the
+  SAME shared `DATA_DIR`/`OUTPUT_DIR` each time (producing differently-month-named files into one
+  shared pair of folders, not one folder per month) -- set them to wherever your inputs live. (An
+  earlier version of this repo had three scripts -- `pool_persistence.py`, `consolidate_fragments.py`,
+  `presence_bookkeeping.py` -- with absolute `/home/claude/work/...`-style paths hardcoded despite
+  this claim; caught by external review and fixed. If you find another one, it's a bug, not an
+  exception to this rule.)
 
-A RandomForest model is fit against that context to produce an expected score per venue; the
-residual (actual minus expected) is z-scored **within borough** (so venues are compared to
-similar peers, not citywide) to flag statistical outliers.
+## Known limitations
 
-That residual comes from a spatially-blocked, BUFFERED cross-validation, not a random one.
-Nearby venues' residuals are correlated (documented below under **Known limitations**, r≈0.52-0.61
-among near neighbors) — a random row-level K-fold split lets a venue's own physical neighbors leak
-into its training fold, inflating validation R² relative to genuine generalization to an unseen
-neighborhood. Venues are grouped into ~2000ft (610m) grid cells (projected to NY State Plane
-feet) and 5-fold cross-validation is grouped by cell (`GroupKFold`); on top of that, a 1500ft
-spatial BUFFER additionally excludes any training venue within 1500ft of a test-fold venue, not
-just venues sharing its own cell (Note 7, a fifth round of external review -- see "No spatial
-buffer between CV folds" under Known limitations for the full derivation and why grid-cell
-grouping alone wasn't enough). This grid-cell, buffered R² (0.496-0.665 across the current 8
-periods, Dec 2025-Jul 2026, device-count weighted) is the PRIMARY number and the one that feeds
-the residuals, z-scores, and outlier flagging described below; the original random row-level
-K-fold R² (0.76-0.77) is still fit and reported alongside it as a secondary comparison figure
-only, as is the un-buffered grid-cell R² (0.55-0.73, the PRIMARY number before Note 7 -- see that
-bullet). December's buffered R² (0.496) is the lowest of the 8 periods -- it's also by far the
-smallest period (10,048 eligible venues, under half of July's 26,662), so a 1500ft buffer excludes
-a larger share of an already-small, sparser training set; every data-quality check run on
-December came back clean, so this reads as a real small-N effect of the buffer rather than a data
-issue, but it's worth knowing about rather than rounding away.
+The analysis covers commercial and secular public venues in the vendor panel. The score reflects monthly visitor composition using neighborhood income proxies. The eight-month window supports inference about persistence within the study period.
 
-Outliers are flagged as the top/bottom
-0.5% of venues **within each borough** (not a flat citywide count): a fixed citywide number of
-"slots" doesn't scale with borough size, and is sensitive to month-to-month noise near the cutoff
-in a way a per-borough percentage isn't. This replaced an earlier flat top/bottom-30-citywide rule
-after checking it directly against this data: two of the project's flagship venues (Jacob Riis
-Beach, Chens Fresh Food Market) were genuinely extreme for their own borough but narrowly missed
-the flat citywide cutoff some months — a concrete case of the exact failure mode a fixed-count
-rule is prone to. A venue is only treated as a real finding, not noise, if it clears the following
-bars:
+- **Device counts vs. real foot traffic**: `income_known_devices` measures how many visitors the
+  mobile-location panel captured and could confidently trace to a home neighborhood -- not how
+  many people actually visited. A venue showing 89 income-known devices in a month plausibly saw
+  far more real foot traffic; the panel only ever samples a fraction of it. That distinction
+  matters because a modest device count means the income-mix score rests on a thinner slice of a
+  venue's true visitor base, which makes it more sensitive to a handful of unusual devices --
+  regardless of how busy the place actually is. Many flagged venues sit just above the 50-device
+  eligibility floor, and that's why we treat individually-named small businesses as leads worth
+  on-the-ground verification rather than settled findings; the neighborhood- or corridor-level
+  pattern is the safer unit of analysis in most cases.
+- **Panel representativeness**: neither Dewey nor Veraset's own documentation discloses what
+  share of the population their location panel captures or how representative it is by
+  income, race, or age -- that isn't something this project can audit directly. (Veraset does
+  disclose panel *size* and rough geographic coverage -- roughly 70% of census block groups,
+  ~90% of populated ones, varying month to month, with the US panel averaging 24.1 million
+  devices so far in 2026, down from 50.1 million in 2024 -- but not its demographic skew.) The
+  closest available evidence on that skew is an independent, peer-reviewed analysis of
+  SafeGraph data (the same general category of commercial POI-visit data Veraset's product
+  descends from, though not an audit of this exact panel): Li, Z., Ning, H., Jing, F., & Lessani, M.N. (2024). "Understanding
+  the Bias of Mobile Location Data Across Spatial Scales and Over Time: A Comprehensive Analysis
+  of SafeGraph Data in the United States." *PLOS ONE*. It found households earning under $50k are
+  significantly underrepresented (most pronounced in the South and Midwest), the $50k-$100k band
+  is the best-represented income group, Hispanic populations are notably underrepresented in
+  several states, and representation of both low-income and minority populations is worse in
+  rural counties than urban ones. This doesn't tell us the size of the effect specifically in
+  NYC, and the direction of the resulting distortion is not uniform across venues -- it depends
+  on a venue's true composition, not a blanket "everything reads low." At a venue that is
+  genuinely used across income levels, undercounting the low end mostly shaves visibility off an
+  already-mixed crowd, so the observed score likely *understates* true mixing. At a venue whose
+  true visitor base is dominated by one lower-income group with only a thin overlay of other
+  visitors, the same undercounting can make that thin overlay look proportionally larger than it
+  is, manufacturing an appearance of mixing that may not be real. Practically: the "more mixed
+  than expected" finding for a place with independent, non-dataset evidence of broad, cross-class
+  use (Jacob Riis Beach's century of documented public, cross-class history) sits in the first,
+  lower-risk case; an individually-named small business flagged as surprisingly mixed with no
+  such outside corroboration sits in the second, higher-risk case, and is exactly the kind of
+  claim the eligibility-floor limitation above already says needs on-the-ground verification
+  before naming. The same mechanism cuts the other way for "less mixed than expected" findings:
+  undercounting low-income visitors tends to inflate apparent mixing at low-income-dominated
+  venues, which would make it *harder*, not easier, for a genuinely segregated venue to clear the
+  bar as an outlier -- consistent with the pattern already noted above that "less mixed" outliers
+  have been more statistically stable than "more mixed" ones across all three months.
 
-1. **Bootstrap-stable, under TWO different kinds of resampling**: a venue must hold up under both
-   of two complementary bootstraps, not just one. **Model-refit stability** (30 iterations)
-   resamples which VENUES (rows) go into the training set and refits -- it tests whether the
-   model's ranking is stable, not whether a given venue's own score is. **Visitor-sampling
-   stability** (500 iterations) instead holds the model AND every venue's fixed, out-of-fold
-   spatial-CV expected score completely fixed, and resamples only that one venue's own
-   `income_mixing_score` from `Multinomial(income_known_devices, q1_pct..q5_pct)` -- i.e., "if
-   this venue's visitors that month had been a different, equally likely sample of the same size,
-   how far would its residual move against that SAME fixed expectation?" An earlier version of
-   this bootstrap refit the model on every resampled draw and re-flagged against a newly-refit
-   expectation each time, which mixed visitor-sampling noise together with model-refit noise and
-   made the two bootstraps partially redundant with each other; comparing every draw against one
-   fixed reference isolates pure visitor-sampling noise, and is also why this bootstrap now runs
-   500 draws per venue instead of 30 -- there's no refit per draw anymore. The two catch different
-   failure modes: a venue that's stable under model-refit but noisy under visitor-sampling is one
-   whose home, device-count-limited sample is doing most of the work, not a genuinely improbable
-   pattern.
-2. **Persistent across months, not just repeatedly flagged**: the entire pipeline -- feature
-   build, model fit, both bootstraps -- is rebuilt from scratch on each separate month of data.
-   Rather than just checking whether a venue gets re-flagged, each venue's per-month OBSERVED
-   spatial-CV residual (`improbable_copresence_cv` -- actual score minus the fixed, out-of-fold
-   model expectation) is pooled across every month it clears the eligibility floor with a
-   REML + Hartung-Knapp random-effects meta-analysis (the ADOPTED method; see **Known
-   limitations** for why DerSimonian-Laird, kept only as a diagnostic/comparison here, is known
-   to be anti-conservative at this sample size), weighted by the inverse of that month's
-   visitor-sampling-bootstrap variance (see **Known limitations** for the real numbers and an
-   important correction to how this used to be computed) -- separating genuine month-to-month
-   movement in a venue's own mixing from visitor-sampling noise, producing a pooled estimate and
-   a CONDITIONAL confidence interval (conditional on the fitted contextual model -- see below for
-   what that does and doesn't cover) that widens honestly when a venue's months disagree with each
-   other more than sampling noise alone would predict. The resulting p-values go through a
-   Benjamini-Hochberg false-discovery-rate correction across every venue with 2+ eligible months
-   (a venue tested only once has no independent replication to assess persistence against, so it's
-   excluded from that correction rather than diluting or inflating it). Each venue also gets a
-   plain-language `persistence_tier` label (`repeated_evidence` at 2 months, `provisional_persistence`
-   at 3, `current_period_persistence` at all 4 of the current April-July window) -- see **Known
-   limitations** for why none of this can yet earn the word "annual."
+- **`balance_score` is a robustness check, not independent confirmation**: an earlier draft of
+  this methodology treated a venue's also being extreme under `balance_score` as a third,
+  independent bar alongside bootstrap stability and cross-month replication. Directly checking
+  this: among venues flagged by `income_mixing_score`, the two metrics' residual z-scores
+  correlate at roughly 0.98. That's not independent evidence -- the two scores are overwhelmingly
+  tracking the same underlying signal, not catching different things. `balance_score` still has
+  value as a check that the primary score isn't an artifact of one particular target definition,
+  but it should not be described as a second, unrelated confirmation of a finding.
+- **Lingering/dwell measurement is not used in the headline scores**: `income_mixing_score`
+  and `balance_score` -- and every feature in the RandomForest model -- are built entirely
+  from visitor counts by income quintile; no dwell-time or "lingering" measure feeds into
+  either. A separate score family (`typical_dwell_mixing_score`, `dwell_balance_score`,
+  `shared_balance_score`, and the `shared_candidate` gate) was explored to check whether
+  headline venues also cleared a stricter, dwell-based bar, and almost none did (1.6% of
+  eligible venues clear `shared_candidate`; 74% of eligible venues have zero devices meeting
+  the lingering criterion in at least one income quintile). That's largely a measurement
+  artifact, not a behavioral finding: Veraset changed how a "visit" gets attributed in
+  mid-2024 (a single ping now qualifies, versus two pings ~4 minutes apart previously), and
+  dwell time now reads as zero for the large majority of visits nationally (74-80% per
+  Veraset's own documentation) -- not because visits got shorter, but because a single ping
+  can't establish a duration in the first place. The near-total failure of the dwell-based
+  family to clear its own bar reflects that measurement gap, not evidence that few venues
+  sustain an income-diverse crowd. Since these scores were never used to produce any reported
+  finding, this doesn't affect anything above -- it's documented here so the near-empty
+  `shared_candidate` column isn't mistaken for a result.
+- **Sensitive-location categories are absent, not just underrepresented -- but school PLAYGROUNDS
+  are a documented exception, and were missed by the original check**: Veraset has filtered
+  visits to health care facilities, places of worship, and shelters from its data since August
+  2022 for privacy reasons -- and, confirmed directly against the June 2026 file, K-12 schools
+  as well: searching all 92,168 venues for NAICS 6111 (Elementary and Secondary Schools) returned
+  zero matches, against dozens of colleges, tutoring centers, and specialty-instruction venues
+  that do appear. (One public school, PS 128M, slipped through mislabeled under the
+  college/university NAICS code -- a rare leak relative to that NAICS-based search, but see
+  below for why this check understates how many school-adjacent venues are actually present.)
+  That NAICS-6111 search is name-blind, though, and it misses a real, non-rare category:
+  searching by NAME instead turns up 142 distinct venues named "P.S. ###" (the standard NYC
+  public-school naming convention) across the 8 pooled periods. 141 of them are filed under
+  "Museums, Historical Sites, and Similar Institutions" -> "Nature Parks and Other Similar
+  Institutions," not any education NAICS code, which is why the NAICS-6111 search didn't catch
+  them. This is almost certainly NYC's Schoolyards to Playgrounds program: the public,
+  after-hours-accessible playground attached to a school building gets its own point-of-interest,
+  tagged as a park rather than a school, since it's the playground's foot traffic being measured,
+  not the school building's. These are a genuinely different thing from the school itself (no
+  instructional space, no enrolled-student data, open to the general public outside school
+  hours), so excluding them outright isn't obviously correct either -- but reporting "zero K-12
+  schools, one rare leak" without mentioning 141 school-adjacent playgrounds materially
+  undersold how present this category is. 28 of the 142 clear the ADOPTED FDR bar (`fdr_sig_05_hk`
+  in `consolidated_pooled_persistence_2026.csv`), skewing toward less-mixed-than-expected (18 of
+  28, vs. 10 more-mixed) -- plausibly because a schoolyard playground's visitors are weighted
+  toward its zoned attendance area in a way a general park isn't, though this dataset can't test
+  that mechanism directly. Any bullet or figure elsewhere in this README or the app that cites a
+  "P.S. ###"-named venue (e.g. a top-significant-venue table) should be read as a schoolyard
+  playground, not literally the school campus. This isn't a sampling gap that undercounts an
+  otherwise-present category for the health care/worship/shelter/true-school-building cases;
+  those venue types cannot appear in this analysis at all, regardless of how popular or
+  income-mixed they might be. That matters for how this project frames itself: Oldenburg's
+  original "third place" concept and Klinenberg's "social infrastructure" both treat
+  congregations and schools as central examples of places that foster cross-class contact, and
+  this dataset structurally cannot speak to either category (the schoolyard-playground exception
+  above is a genuinely different venue, not a loophole back into measuring the school itself). A
+  sensitive location nested inside
+  a larger one (a cafeteria inside a school, a gift shop inside a hospital) is removed along
+  with it too, which can make an otherwise-ordinary venue disappear for reasons unrelated to
+  its own category.
+- **Category reliability**: `top_category`/`sub_category` come from the location-data vendor and
+  aren't fully reliable -- see the "libraries under NAICS 712" note above for the general
+  pattern. We spot-checked every vendor-tagged "library" against NYC's official public library
+  locations (`NYC_Library_Locations.csv`, from NYC Open Data, combining the NYPL/BPL/Queens
+  Public Library systems -- see `verify_library_categories.py`) by nearest-neighbor distance.
+  One branch, Castle Hill, was mistagged as a grocery store and is now treated as a library in
+  any library-level figure. One vendor-tagged "library," Washington Square Library, sits ~260m
+  from the nearest real library point -- inside Washington Square Park itself rather than at a
+  library address -- and could not be confirmed as an actual library; it's excluded from the
+  libraries analysis rather than reported as a finding. Plain proximity matching is noisy in
+  dense blocks (lots of unrelated venues sit within a few dozen meters of any given building),
+  so this was a targeted check, not a wholesale recategorization, and shouldn't be read as
+  having validated every other category in the data.
+- **Location vs. category**: location predicts how mixed a venue reads far more than what kind
+  of business it is does. Nearest-neighbor spatial autocorrelation of the model's residuals (how
+  much more or less mixed a venue is than the model expects, after accounting for its category,
+  income, race, population density, and transit/tourist/chain-business context) comes out to
+  r≈0.52-0.61 depending on how many neighbors are averaged (R²≈0.27-0.37) -- a venue's "surprise"
+  score is strongly predicted just by its physical neighbors' surprise scores, independent of
+  category. Category itself explains far less: `top_category` (24 groups) accounts for under 1%
+  of the variance left in that residual once the model has already used it as an input, and only
+  about 2.9% of the raw, pre-model mixing score. In Cobble Hill specifically, an 11-venue cluster
+  of flagged businesses spanning several unrelated categories all cleared the surprise threshold
+  together, in the same direction -- a pattern that fits something about that stretch of blocks
+  much better than it fits anything the businesses have in common. This is also the motivation
+  for the spatially-smoothed local-income feature described above: averaging the income context
+  of nearby venues, not just a venue's own census block, is a direct test of whether some of this
+  spatial clustering is really just uncaptured neighborhood income context. Adding it modestly
+  reduced, but didn't eliminate, both the spatial autocorrelation and the Cobble Hill cluster's
+  average surprise score (about 9% smaller in absolute z-score terms). The practical takeaway
+  this project draws from all of this: a corridor-level or neighborhood-level pattern is real and
+  worth flagging, but pinning it on an individual named business is a much weaker claim than the
+  data supports, and isn't one this project intends to make.
 
-A second scoring approach, `balance_score`, is also fit and checked against flagged venues (see
-`fit_balance_model_2026_0{4,5,6,7}.py` below), but it isn't treated as an independent third bar:
-empirically it tracks `income_mixing_score` too closely (~0.98 correlated among flagged venues)
-to count as separate confirmation. It functions as a robustness check that the primary score
-isn't an artifact of one particular target definition, not as corroborating evidence from an
-unrelated measure — see **Known limitations** for the full caveat.
+  Two checks were run to make sure this wasn't an artifact of the wrong level of categorization
+  or of the vendor's category labels themselves. First, granularity: category's explanatory power
+  was tested at three resolutions -- the pipeline's own coarse `encounter_type` grouping (3
+  buckets), the vendor's `top_category` (24 groups), and its `sub_category` (62 groups) -- and it
+  moves almost exactly the way you'd expect if the category signal is genuinely weak rather than
+  mismeasured: it collapses going coarser (`encounter_type` explains under 0.3% of raw variance)
+  and is essentially flat going finer (`top_category` and `sub_category` both sit around 2.9%).
+  If a more predictive category boundary existed at some level between these, finer categories
+  should have explained meaningfully more than coarser ones; instead the relationship saturates
+  almost immediately, which argues against "we haven't sliced business type finely enough" as the
+  explanation. Second, mislabeling specifically between public institutions and commercial
+  venues -- the two categories furthest apart in character, and the pairing most likely to
+  distort this finding if the vendor's tagging confused them. Cross-checking venue names against
+  category assignments found the crossover rate is low in both directions (0.7% of civic-tagged
+  venues have food/drink-sounding names, 0.08% of commercial-tagged venues have civic-sounding
+  names), and most of even those turned out to be correctly tagged businesses whose names are
+  simply misleading (Fraunces Tavern is genuinely a museum; Washington Market Park is genuinely a
+  park). Two real errors did surface -- Castle Hill Branch Library tagged as a grocery store
+  (already noted above) and Bar-Ilan University tagged as a drinking establishment, apparently
+  from automated tagging catching the substring "Bar" in the name -- both worth correcting, but
+  at roughly two confirmed errors across the full eligible universe, mislabeling isn't a
+  plausible explanation for category's weak showing overall. Taken together: business category,
+  checked at multiple resolutions and cross-referenced against name-based sanity checks,
+  consistently explains only a small share of why a venue reads as more or less mixed than
+  expected -- far less than location does. This isn't a measurement artifact; it's a real feature
+  of the data.
+- **POI fragmentation, now corrected with a general citywide pass rather than a one-off fix**: a
+  handful of physical locations are represented by more than one catalog entry sharing the same
+  footprint but different names -- most notably the Jacob Riis Park/beach complex in the
+  Rockaways. An earlier version of this section fixed that one case by hand; `consolidate_fragments.py`
+  now does this citywide and systematically, so the same correction applies everywhere it occurs,
+  not just where we happened to look. It groups venues by THREE conditions together: within 75ft
+  (~23m) of each other spatially, name-token Jaccard similarity >=0.4 after stripping stopwords
+  (including street-suffix words like "street"/"ave"/"blvd" -- added after an early version of
+  this check nearly merged "Knapp Street Pizza" with the unrelated "Knapp Street Bagel Cafe" on
+  shared street-name tokens alone) and normalizing a trailing possessive `'s` so "Lorenzo's"
+  tokenizes the same as "Lorenzo" (UPDATE, Note 9 -- see "Fragment-consolidation device dedup"
+  under Validation checks already run above: the vendor's own parent/child and shared-polygon
+  flags surfaced this as a real, if modest, apostrophe-driven near-miss gap), AND the same vendor
+  `top_category`. Run across the union of all 8 periods' eligible venues (34,943 placekeys -- this
+  grows each time a new period is folded in, since it's a union across periods, not a fixed catalog
+  size), this finds 275 fragment groups (554 placekeys merged down to 275 entities); 49 of those
+  groups are flagged separately as exact-name matches (e.g. two "Starbucks" entries, two "The
+  Salvation Army" entries) -- a real chain/franchise sitting twice in the same spot is plausible,
+  but so is a genuine chain having two nearby-but-distinct locations, so these 49 are listed in
+  `fragment_groups_report.csv` for a manual glance rather than auto-merged with full confidence.
 
-## Validation checks already run
+  Merging a confirmed fragment group sets its merged `income_mixing_score` as a device-count-
+  weighted average of each PRESENT fragment's OWN `income_mixing_score` that month (UPDATE, Note 6
+  -- see "The merged-group score's Jensen's-inequality asymmetry" above: an earlier version of this
+  pass instead took the entropy of the fragments' summed q1-q5 device counts, which is mechanically
+  biased upward relative to this by Jensen's inequality, for reasons unrelated to real mixing), and
+  sets its merged "expected" reference as the same device-count-weighted average of each fragment's
+  OWN already-fitted `expected_mixing_cv` -- a combination rule over existing fitted predictions,
+  explicitly NOT a full model refit on merged covariates, stated plainly as a real limit of the
+  quick-turnaround approach rather than overclaimed rigor. The merged entity then gets its own
+  visitor-sampling bootstrap (also updated for Note 6 to match this combination rule -- see above)
+  and is pooled across months exactly like any other venue (see the persistence bullet above).
+
+  For the Jacob Riis complex specifically: the correct group is 4 fragments -- "Riis Park Visitor
+  Center," "Jacob Riis Park," "The People's Beach at Jacob Riis Park," and a "Jacob Riis Beach"
+  entry that IS part of the real Rockaways cluster -- all within the 75ft threshold, same
+  category, name-Jaccard above 0.4. (The current pooled estimate -- `mu_hk`, CI, `q_bh_hk` -- is
+  reported in exactly one place, the "Jacob Riis Park / beach complex" bullet under "Persistent
+  across months" above, rather than repeated here where an earlier draft's copy had drifted out of
+  sync with it; see that bullet for the real numbers and every method-change caveat.) Critically,
+  this is NOT the same "Jacob Riis Beach" originally flagged in passing conversation as "tagged
+  Brooklyn instead of Queens, clearly a mis-assignment" -- that was a misreading of the data, not a
+  data bug. There is a genuinely separate, different "Jacob Riis Beach" catalog entry, 14.6km away
+  in Brooklyn (confirmed by haversine distance, a different `cbg_geoid`, a much smaller footprint,
+  and no spatial or name-similarity edge to the Rockaways group under this consolidation's rule),
+  which correctly stays its own unmerged singleton entity, pooling to a small positive effect that
+  does NOT clear the adopted FDR bar (see the "Separately..." paragraph right after that same
+  bullet above for its current numbers) -- entirely on its own, unrelated merits, and must not be
+  cited as part of, or against, the real Jacob Riis finding.
+- **Most observed venues never reach the model, and now there's a precise, per-venue-month
+  accounting of why**: `presence_bookkeeping.py` compares the FULL raw vendor export (88k-94k
+  venues/month, before ANY filtering) against what actually reaches the pooled persistence table,
+  for every consolidated entity and month, and assigns one of six statuses: `pooled`,
+  `present_ineligible` (under the 50-device floor), `present_eligible_excluded_by_category`,
+  `present_eligible_no_income_data`, `present_eligible_fragment_rescue_not_fitted`, or `absent`
+  (zero devices observed that month -- see the caveat below). Investigating an initially huge,
+  undifferentiated "present and eligible but not pooled" count (20,000+ venues/month) found it's
+  fully explained by three specific, now-documented mechanisms, not a mystery gap:
+  1. **The `encounter_type` category filter** (`build_features_2026_0X.py`, previously
+     undocumented at this level of detail): a venue only enters the model at all if its
+     `top_category` falls into `public_civic`/`commercial_social`/`personal_social` --
+     categories like auto dealers, gas stations, contractors, and most retail unrelated to
+     public/social space (`mobility`/`work_private`/`other`) are excluded regardless of device
+     count, before the 50-device floor is even applied. This is a real, intentional design
+     choice -- not a bug -- but it means the ~27,000-30,000-establishment universe this project
+     reports is restricted to specific encounter categories by construction, not simply "every
+     actively-visited NYC establishment," and that should be stated plainly wherever that
+     establishment count is cited (see the pitch document). Accounts for ~96% of the gap
+     (20,730-21,908 venues/month, varying slightly by month).
+  2. **CBG-income match failure**: a venue's spatial geocode to a Census block group can succeed
+     while that specific block group still has no income record at all in the ACS extract --
+     consistent with mostly-unpopulated block groups (parks, cemeteries, industrial land).
+     Accounts for the remaining ~4% (878-1,017 venues/month).
+  3. **Fragment-rescue groups that clear the combined floor but were never individually fitted**:
+     a handful of consolidation groups (8 venue-months total, across all four months, all 2-fragment
+     groups) where the COMBINED income-known-device count clears the 50-device floor but neither
+     individual fragment did on its own in the ORIGINAL (pre-consolidation) pipeline run -- so
+     neither fragment ever got its own `expected_mixing_cv` fit that month, and the merge step
+     (a weighted average of fragments' own fitted predictions, see POI fragmentation above) has
+     nothing to combine. These are correctly-identified "rescued" cases the pipeline still can't
+     pool, not a new unexplained mechanism; after separating out all three mechanisms above, the
+     residual `present_eligible_unexplained` status is confirmed at exactly zero in every month --
+     i.e., nothing is left over that these three don't account for.
+
+  Stated caveat, carried over from the module's own docstring: the raw vendor export itself
+  requires >=1 observed device to produce a row at all, so "absent" here means "zero devices
+  observed that month," not necessarily "not a real place that could have been visited" --
+  distinguishing those two would need the full places catalog (not part of this pipeline), and
+  that gap is flagged rather than quietly elided. Separately, this same bookkeeping surfaced a
+  related, structural limitation worth stating plainly: fragment consolidation (see POI
+  fragmentation above) runs on `model_ready`, which is already filtered to individually-eligible
+  venues, so case 3 above (fragment-rescue) is a genuine, unresolved gap in the current pipeline,
+  not fully fixed by consolidation alone -- quantified here rather than left as an assumption.
+
+## Environment
+
+Python with pandas, NumPy, SciPy, scikit-learn, GeoPandas, and Shapely. The raw-parquet notebook steps also require DuckDB and PyArrow.
+
+## Methodology changelog
+
+These notes preserve the record of earlier methods, validation runs, and superseded estimates. The [current workflow](#current-workflow) gives the production run order.
+
+| Area | Methodological change |
+| --- | --- |
+| Spatial validation | Random row folds and then unbuffered grid folds gave way to buffered grid folds as the source of primary predictions. Both earlier designs remain comparisons. |
+| Visitor sampling | Fixed-prediction resampling separated visitor-sampling noise from model refits. The pooled visitor variance now uses a Dirichlet–multinomial estimate. |
+| Persistence | REML with Hartung–Knapp inference replaced DerSimonian–Laird as the primary estimate. The current workflow incorporates model-prediction variance and lag-one temporal dependence. |
+| Venue fragments | Citywide consolidation replaced ad hoc treatment of duplicate venue fragments. Note 13 corrected the treatment of missing prediction variance. |
+| Model-refit stability | Note 14 promoted the grid-cell bootstrap to the default. The eight-period rerun supersedes the earlier July-only comparison. |
+
+### Earlier replication window
+
+- The model explains roughly 73-75% of the variance in venue-level mixing across the three
+  replicated months; the rest is unexplained, which is normal for social/behavioral data but
+  means "expected" is a statistical baseline, not a claim about what should happen at a given
+  venue.
+- The "less mixed than expected" outliers are consistently somewhat more statistically stable
+  than the "more mixed" ones across all four months.
+- Three of the four replication months (May-July 2026) are summer; a fourth, April 2026, was
+  added specifically to test whether one of the headline venues (a public beach) is a
+  warm-weather-specific draw rather than a year-round effect -- see the persistence bullet below
+  for the answer (it is: `I2`=96.3% for that venue, meaning most of its month-to-month movement is
+  real seasonal variation, not sampling noise). No fall/winter month has been tested yet.
+
+### Earlier validation and sensitivity checks
 
 Four specific defensibility questions came up in review. Stated plainly here, with what was
 actually checked, rather than just asserted:
@@ -422,400 +658,8 @@ only so far -- reassuring, not exhaustive; see `sensitivity_neighborhood_diversi
 two output CSVs for the full numbers, and rerun with a different `MONTH` env var to extend the
 check to more periods.
 
-## Repo structure
+### Detailed review notes
 
-```
-income_mixing_model.ipynb       Main annotated notebook: feature engineering (including the
-                                 ACS income-proxy construction), model fit, bootstrap, and the
-                                 full methodology writeup in markdown cells alongside the code.
-
-geocode_venues_to_cbg.py        Assigns each venue its own Census block group by spatially
-                                 joining its lat/long to the TIGER/Line block-group shapefile.
-                                 Run once per month, before build_features_2026_0X.py. Produces
-                                 cbg_geoid_2026_0X.csv. Requires geopandas and shapely.
-
-build_features_2026_0{4,5,6,7}.py Standalone script version of the feature pipeline, one per
-                                 replication month, used for the cross-month check described
-                                 in the notebook. Also merges in q1_devices..q5_devices from
-                                 the FULL (non-slim) analysis_pois_2026_0X.csv export, needed
-                                 for fit_mixing_model_2026_0X.py's visitor-sampling bootstrap.
-                                 Produces model_ready_2026_0X.pkl.
-
-fit_mixing_model_2026_0{4,5,6,7}.py   Fits the final model against income_mixing_score, weighted
-                                     by device count, CV'd with a ~2000ft grid-cell-blocked
-                                     GroupKFold (primary) plus a random KFold reported only as
-                                     a secondary comparison, runs TWO 30-iteration bootstraps
-                                     (model-refit resampling and visitor-sampling resampling of
-                                     each venue's own q1-q5 device counts -- see Known
-                                     limitations), saves stable top/bottom-0.5%-per-borough
-                                     lists with both stability figures attached. FIXED (Note 7,
-                                     a fifth round of external review -- see Known limitations,
-                                     No spatial buffer between CV folds): the PRIMARY CV now
-                                     excludes, from each fold's training set, any point within
-                                     BUFFER_FT=1500ft of that fold's test points -- not just
-                                     points sharing a test point's own grid cell -- to close the
-                                     near-boundary leakage the plain grid-cell blocking left open.
-
-fit_balance_model_2026_0{4,5,6,7}.py  Fits the same feature set against balance_score as a
-                                     robustness check (see Known limitations -- this score
-                                     is not independent of income_mixing_score), also weighted
-                                     by device count and CV'd the same grid-cell-blocked way.
-
-verify_library_categories.py    Spot-checks vendor-tagged "library" venues against NYC's
-                                 official public library locations by nearest-neighbor distance
-                                 -- see "Category reliability" under Known limitations. Reads
-                                 NYC_Library_Locations.csv plus a venues_2026_0X_slim.csv-style
-                                 export; prints matches/mismatches, doesn't change any file.
-
-estimate_overdispersion.py      REVISED after a third round of external review (Note 5 -- see
-                                 Known limitations): cross-period check, now over all 8 periods
-                                 instead of the original 3, of the independence assumption behind
-                                 the visitor-sampling bootstrap. Finds real evidence FOR
-                                 extra-multinomial clustering (corrected VIF~1.48, reversing the old
-                                 3-month 0.91 reading) and now saves an ADOPTED S_hat/rho_hat (plus
-                                 its honest sensitivity range) to overdispersion_estimate.pkl for
-                                 estimate_visitor_sampling_variance_dm.py to use -- no longer just a
-                                 print-and-stop diagnostic. Run once all 8 periods'
-                                 model_ready_<PERIOD>.pkl files exist (needs the full balanced panel
-                                 to measure serial correlation honestly).
-
-estimate_visitor_sampling_variance_dm.py  REQUIRED pipeline step (Note 5 fix): re-estimates every
-                                 eligible venue's visitor-sampling variance using a Dirichlet-
-                                 multinomial-corrected bootstrap instead of fit_mixing_model_2026_0X.
-                                 py's plain-multinomial one, using estimate_overdispersion.py's
-                                 adopted S_hat. Cheap (~1-2 minutes per period -- no model refit,
-                                 just resampling). Run once per period via MONTH env var, AFTER
-                                 estimate_overdispersion.py and BEFORE pool_persistence.py/
-                                 consolidate_fragments.py, which now read resid_vs_mean/resid_vs_var
-                                 from here instead of from fit_mixing_model_2026_0X.py's output.
-                                 Reads model_ready_<MONTH>.pkl, results_mixing_<MONTH>.pkl, and
-                                 overdispersion_estimate.pkl; produces
-                                 visitor_sampling_variance_dm_<MONTH>.csv.
-
-estimate_model_prediction_variance.py  REQUIRED pipeline step (promoted from a one-off
-                                 sensitivity check after external review -- see Known limitations,
-                                 Model prediction variance): spatial-block bootstrap (same design as
-                                 sensitivity_spatial_block_bootstrap.py) that estimates every eligible
-                                 venue's model-refit/prediction variance for one period, so
-                                 pool_persistence.py/consolidate_fragments.py can fold it into their
-                                 pooling weight instead of using visitor-sampling variance alone.
-                                 ~10-15 minutes per period (reruns the full grid-cell-blocked
-                                 GroupKFold(5) 15 times). Run once per period via MONTH env var,
-                                 BEFORE pool_persistence.py/consolidate_fragments.py for that period.
-                                 Reads model_ready_<MONTH>.pkl; produces
-                                 model_prediction_variance_<MONTH>.csv. FIXED (Note 7): each
-                                 replicate's GroupKFold(5) now applies the same BUFFER_FT=1500
-                                 spatial buffer as fit_mixing_model_2026_0X.py's PRIMARY CV,
-                                 recomputed fresh per replicate since the block bootstrap can
-                                 duplicate a cell's rows.
-
-estimate_temporal_dependence.py  REQUIRED pipeline step (Note 10 fix -- an eighth round of
-                                 external review): direct, all-lag test of the pooling's
-                                 implicit independent-months assumption on the real pooled
-                                 residual r_vm (not the related-but-different quintile-share
-                                 check behind estimate_overdispersion.py), on the same 7,838-venue
-                                 balanced panel. Finds a real, one-lag-only excess correlation
-                                 (+0.156 raw / +0.180 standardized at lag 1, fading to at-or-below
-                                 the demeaning-artifact benchmark by lag 2+) and saves the ADOPTED
-                                 single-point rho (+0.1683, mean of the two lag-1 estimates) to
-                                 temporal_dependence_estimate.pkl for pool_persistence.py/
-                                 consolidate_fragments.py's GLS covariance to use. Run once all 8
-                                 periods' results_mixing_<PERIOD>.pkl,
-                                 visitor_sampling_variance_dm_<PERIOD>.csv, and
-                                 model_prediction_variance_<PERIOD>.csv files exist (needs the full
-                                 balanced panel to measure serial correlation honestly, same
-                                 requirement as estimate_overdispersion.py). Run BEFORE
-                                 pool_persistence.py/consolidate_fragments.py. See Known
-                                 limitations, "The independence assumption -- FIXED (Note 10...)".
-
-pool_persistence.py             Pools each venue's per-month residual (the fixed-reference point
-                                 estimate from fit_mixing_model_2026_0X.py above, pooled against an
-                                 overdispersion-corrected sampling variance -- Note 5) across however
-                                 many months it cleared the eligibility floor, via a REML +
-                                 Hartung-Knapp random-effects meta-analysis over var_combined =
-                                 visitor-sampling + model-refit variance, now with an explicit GLS
-                                 covariance structure for calendar-adjacent months' measured lag-1
-                                 serial dependence (rho=+0.1683, fixed -- Note 10, the ADOPTED
-                                 method and weight; DerSimonian-Laird is kept only as a
-                                 diagnostic/comparison -- see Known limitations), then applies a
-                                 Benjamini-Hochberg FDR correction across venues with 2+ eligible
-                                 months -- see Known limitations. Reads every month's
-                                 results_mixing_2026_0X.pkl, model_prediction_variance_<MM>.csv,
-                                 (Note 5) visitor_sampling_variance_dm_<MM>.csv, and (Note 10)
-                                 temporal_dependence_estimate.pkl; produces
-                                 pooled_persistence_2026.{pkl,csv}. Superseded for most purposes by
-                                 consolidate_fragments.py below, which reruns this same pooling on
-                                 fragment-consolidated entities -- kept because it's also the
-                                 pre-consolidation sanity check referenced in Known limitations.
-
-consolidate_fragments.py        Citywide pass that groups POI-catalog fragments representing the
-                                 same real place (spatial proximity within 75ft + name-token
-                                 Jaccard similarity + same top_category; see Known limitations --
-                                 POI fragmentation) and reruns the persistence pooling above
-                                 (including Note 10's GLS temporal-dependence correction) on the
-                                 merged entities, including Note 5's overdispersion correction --
-                                 singletons pick it up via the same visitor_sampling_variance_dm_
-                                 <MM>.csv merge as pool_persistence.py, while merged fragment groups
-                                 get their OWN Dirichlet-multinomial bootstrap re-run on their
-                                 combined quintile counts (not covered by that per-venue CSV), using
-                                 the same adopted S_hat from overdispersion_estimate.pkl. A merged
-                                 group's observed score (Note 6 -- see Known limitations, "The
-                                 merged-group score's Jensen's-inequality asymmetry") is now a
-                                 device-weighted average of each fragment's OWN income_mixing_score,
-                                 matching merged_expected_cv's own combination rule, instead of the
-                                 entropy of the fragments' pooled/summed counts; the merged group's
-                                 own bootstrap above was updated to match (resamples each fragment's
-                                 own counts independently and averages their scores, rather than
-                                 pooling counts before scoring). Produces fragment_groups_report.csv
-                                 (275 groups, 49 flagged as exact-name matches worth a manual glance
-                                 -- grouping unaffected by Note 5 or Note 6; UPDATED by Note 9's
-                                 possessive-apostrophe normalization in name_tokens, see Validation
-                                 checks already run above) and
-                                 consolidated_pooled_persistence_2026.{pkl,csv} -- this is the
-                                 canonical, current persistence table; prefer it over
-                                 pooled_persistence_2026.{pkl,csv} above.
-
-presence_bookkeeping.py         Per consolidated entity and month, distinguishes "absent,"
-                                 "present but under the eligibility floor," "present and eligible
-                                 but excluded by the encounter_type category filter," "...but no
-                                 CBG income match," "...but only rescued over the floor by
-                                 fragment-combining after the fact, so never individually fitted,"
-                                 and "pooled" -- so a venue missing from a month's pooled table
-                                 reads as what it actually is rather than "not mixed." See Known
-                                 limitations. Produces presence_bookkeeping_2026.csv.
-
-geo_temporal_holdout_validation.py   Tests whether the model generalizes across TIME, not just
-                                 across space within one month -- see Validation checks already
-                                 run above. Trains on three months pooled, predicts the fourth,
-                                 with venues grid-cell-blocked out of training in ALL months (not
-                                 just the held-out one) so a test venue was never seen anywhere.
-                                 Reads all four months' model_ready_2026_0X.pkl; produces
-                                 geo_temporal_holdout_results.csv.
-
-sensitivity_fragments.py        Stress-tests the two consolidation thresholds in
-                                 consolidate_fragments.py (75ft, name-token Jaccard≥0.4) across a
-                                 42-combination grid -- see Validation checks already run above.
-                                 Reruns the clustering step, then (Note 8) re-merges and reruns
-                                 the full REML+Hartung-Knapp pooling/BH-FDR at every grid point --
-                                 not just a clustering/CV-correctness check, but whether the
-                                 threshold choice moves the actual FDR survivor count and the four
-                                 named venues' significance calls. Reads all 8 periods'
-                                 model_ready_2026_0X.pkl plus each period's
-                                 visitor_sampling_variance_dm_<PERIOD>.csv and
-                                 model_prediction_variance_<PERIOD>.csv; produces
-                                 sensitivity_fragments_results.csv.
-
-fragment_dedup_crosscheck.py     Cross-checks consolidate_fragments.py's clustering against the
-                                 vendor's OWN authoritative duplicate/overlap signals -- Note 9, a
-                                 seventh round of external review, on the concern that summing
-                                 q1-q5_devices across fragment members (see Known limitations, POI
-                                 fragmentation) could double- or under-count if the vendor's own
-                                 visit attribution isn't as exclusive as assumed. Re-joins
-                                 parent_placekey/shared_candidate/polygon_class from the raw
-                                 analysis_pois_<PERIOD>.csv (present in all 8 periods' raw exports,
-                                 but only build_features_2026_04.py currently carries them into
-                                 model_ready -- a minor, separate inconsistency, not yet fixed) onto
-                                 the union of eligible venues, then checks (a) parent/child pairs
-                                 that are BOTH eligible against fragment_groups_report.csv's actual
-                                 grouping (double-count risk), and (b) SHARED_POLYGON/shared_candidate
-                                 venues NOT in any group, widened to 150ft/any name-token overlap, for
-                                 plausible same-place duplicates the 75ft/Jaccard>=0.4 production
-                                 thresholds missed (under-count risk). See Validation checks already
-                                 run above for the findings and the apostrophe-normalization fix this
-                                 surfaced. Reads model_ready_<PERIOD>.pkl, analysis_pois_<PERIOD>.csv,
-                                 and fragment_groups_report.csv; produces
-                                 fragment_dedup_crosscheck_parent_child.csv and
-                                 fragment_dedup_crosscheck_near_dupes.csv.
-
-sensitivity_eligibility_floor.py  Stress-tests the 50-device eligibility floor in
-                                 build_features_2026_0X.py at four other floors (30, 75, 100,
-                                 150) for April -- see Validation checks already run above.
-                                 Reruns the exact fit_mixing_model_2026_04.py model spec and
-                                 buffered grid-cell-blocked CV at each floor so results are
-                                 directly comparable to the published, buffered baseline. Reads
-                                 the floor=50 model_ready_2026_04.pkl plus a separately-rebuilt
-                                 floor=30 version; produces
-                                 sensitivity_eligibility_floor_results.csv.
-
-sensitivity_eligibility_floor_fdr.py  Companion to sensitivity_eligibility_floor.py (Note 8, a
-                                 sixth round of external review): reruns the FULL downstream
-                                 pipeline -- buffered PRIMARY CV, Note 5's DM visitor-sampling
-                                 bootstrap, the 15-replicate model-refit/prediction-variance
-                                 bootstrap, and pool_persistence.py's REML+Hartung-Knapp/BH-FDR
-                                 pooling -- at floors 30, 75, 100, 150 across all 8 periods, since
-                                 CV R² alone doesn't say whether the floor moves the actual FDR
-                                 conclusions. Compares against the published floor=50's own RAW
-                                 (pre-consolidation) output. Real RandomForest refits at every
-                                 floor/period, materially more expensive than the CV-only check
-                                 above -- see Validation checks already run above for the full
-                                 numbers. Reads model_ready_<PERIOD>.pkl/overdispersion_estimate.pkl
-                                 (published floor=50 outputs) plus build_features_<PERIOD>.py (for
-                                 the floor=30 rebuild); produces
-                                 sensitivity_eligibility_floor_fdr_results.csv.
-
-sensitivity_neighborhood_diversity.py  Tests whether adding a block group's income-distribution
-                                 diversity (computed in census_new.pkl, but never carried into
-                                 the production feature set) changes CV R² or any named venue's
-                                 residual -- see Validation checks already run above. Reruns the
-                                 exact fit_mixing_model_2026_0X.py model spec/CV with the one
-                                 feature added. Reads model_ready_2026_0X.pkl plus census_new.pkl;
-                                 produces sensitivity_neighborhood_diversity_results.csv and
-                                 sensitivity_neighborhood_diversity_named_venues.csv.
-
-sensitivity_spatial_block_bootstrap.py  Corrects the model-refit stability bootstrap in
-                                 fit_mixing_model_2026_0X.py, which resamples individual venues
-                                 (rows) and predicts in-sample rather than respecting the
-                                 project's own spatial blocking -- see Known limitations above.
-                                 Resamples grid CELLS with replacement and reruns the real
-                                 grid-cell-blocked GroupKFold(5) inside each replicate, so every
-                                 re-flagging prediction stays genuinely held out. Reads
-                                 model_ready_2026_07.pkl and results_mixing_2026_07.pkl (for the
-                                 real reference flags); produces
-                                 sensitivity_spatial_block_bootstrap_results.csv.
-```
-
-Run order per period: `geocode_venues_to_cbg.py` -> `build_features_2026_0X.py` ->
-`fit_mixing_model_2026_0X.py` and `fit_balance_model_2026_0X.py` -> `estimate_model_prediction_
-variance.py` (REQUIRED since the model-refit-variance fix -- see Known limitations; reads that
-same period's `model_ready_<MONTH>.pkl`, ~10-15 minutes per period). The notebook is
-self-contained for a single period end to end. `estimate_overdispersion.py` is now ALSO REQUIRED
-(Note 5 -- see Known limitations): run it once all 8 periods' `model_ready_<PERIOD>.pkl` files
-exist (it needs the full balanced panel to measure serial correlation honestly), producing
-`overdispersion_estimate.pkl`'s adopted S_hat. Then run `estimate_visitor_sampling_variance_dm.py`
-per period (~1-2 minutes per period) -- also REQUIRED, and must come after
-`estimate_overdispersion.py` since it reads that S_hat. Once every period's
-`results_mixing_<MONTH>.pkl`, `model_prediction_variance_<MONTH>.csv`, AND
-`visitor_sampling_variance_dm_<MONTH>.csv` exist (i.e. `fit_mixing_model_2026_0X.py`,
-`estimate_model_prediction_variance.py`, and `estimate_visitor_sampling_variance_dm.py` have all
-been rerun for each period in `pool_persistence.py`'s `PERIODS` tuple), run
-`estimate_temporal_dependence.py` (Note 10 -- also REQUIRED, and needs the same full 8-period
-balanced panel as `estimate_overdispersion.py`), producing `temporal_dependence_estimate.pkl`'s
-ADOPTED rho. Then run `consolidate_fragments.py` (which calls the same pooling logic as
-`pool_persistence.py` internally, so running `pool_persistence.py` separately first is optional,
-not a prerequisite), then `presence_bookkeeping.py`, which reads `consolidate_fragments.py`'s
-output.
-
-Regression is weighted by `income_known_devices` (device count) when fitting the RandomForest,
-since `income_mixing_score` has a documented finite-sample bias below ~150 devices (see the
-diagnostic cell in the notebook) that the 50-device eligibility floor alone doesn't correct.
-
-## Data sources (not included in this repo)
-
-- **Mobile location / visit data**: an anonymized, aggregated mobility panel (visit-level
-  records matched to POIs via Placekey, with each device's home location generalized to a
-  Census block group). The panel is Veraset's mobile-location product, accessed through a
-  Dewey Data subscription. Dewey's subscriber terms permit publishing "summary insights
-  derived from the Licensed Data" while restricting redistribution of the raw data itself,
-  with a required acknowledgment for any derived publication -- credited here to Dewey Data
-  and Veraset accordingly. POI category/name/Placekey metadata is SafeGraph's, joined in by
-  Veraset, and warrants its own separate attribution. *[Note for repo maintainer: this
-  reflects Dewey's and Veraset's public terms pages, not a lawyer's review of the actual
-  signed agreement -- confirm against your own order terms (or ask Dewey directly) before
-  this goes public.]*
-- **POI metadata**: Placekey-linked venue attributes (name, category, brand, lat/long).
-- **Census block-group boundaries**: `tl_2025_36_bg` (2025 TIGER/Line block-group shapefile for
-  NY State), public data from the Census Bureau. Each venue's own block group is assigned by
-  spatially joining its lat/long to this shapefile (`geocode_venues_to_cbg.py`) — a venue's
-  borough, neighborhood income, and race context all come from where the venue itself sits,
-  not from where its visitors happen to live.
-- **Census ACS estimates**: block-group-level income and race/ethnicity tables (variable codes
-  like `SE_A14001B_*` and `SE_A04001_*` come from a Social Explorer ACS extract). The
-  cumulative household-income-bracket table (`SE_A14001B_*`) is used to build `income_proxy_v2`
-  instead of the single median-income variable (`SE_A14006_001`), which is suppressed for
-  ~20% of NYC block groups, non-randomly by borough — see the notebook for the full rationale.
-- **MTA subway stations**: `MTA_Subway_Stations.csv`, public data from data.ny.gov / the MTA.
-- **NYC public library locations**: `NYC_Library_Locations.csv`, public data from NYC Open Data
-  (the combined NYPL/Brooklyn Public Library/Queens Public Library point file), used only for
-  the category spot-check in `verify_library_categories.py` -- not a model input.
-
-None of the raw or lightly-transformed vendor mobility data is included or should be added to
-this repo. Before publishing, confirm the vendor's license actually permits sharing the
-derived, venue-level outputs (placekey, scores, residuals) that these scripts produce — some
-data licenses restrict redistribution even of aggregated results.
-
-## What's not here
-
-- Raw or per-device visit records. `build_features_*.py` and the notebook expect an
-  already-aggregated `analysis_pois_2026_0X_slim.csv` (venue-level, including each venue's own
-  lat/long), the FULL (non-slim) `analysis_pois_2026_0X.csv` export of the same month (used only
-  for its venue-level `q1_devices`..`q5_devices` columns, which the slim export drops -- this is
-  still a venue-level aggregate, not a device-level table, just a wider one), and a
-  `cbg_geoid_2026_0X.csv` (venue -> its own geographic Census block group, produced by
-  `geocode_venues_to_cbg.py` from a spatial join against the TIGER/Line block-group shapefile --
-  never derived from visitors' home locations; an earlier `cbg_lookup_2026_0X.csv`, the
-  visitor-derived version this replaced, is obsolete and should not be reintroduced -- see Known
-  limitations).
-- The raw ACS extract and MTA station file — public data, but not redistributed here; fetch
-  your own copies (see Data sources) and point `DATA_DIR` at them.
-- Any file path specific to one machine. Every script reads its paths from environment
-  variables with sensible defaults, never a hardcoded absolute path -- most read `DATA_DIR`/
-  `OUTPUT_DIR` (defaulting to `./data`/`./output`); the scripts that need every month's output at
-  once (`pool_persistence.py`, `consolidate_fragments.py`, `presence_bookkeeping.py`,
-  `geo_temporal_holdout_validation.py`, `sensitivity_fragments.py`,
-  `sensitivity_eligibility_floor.py`) read `OUTPUT_DIR`/`DATA_DIR` too, on the assumption that
-  each month's `build_features_2026_0X.py`/`fit_mixing_model_2026_0X.py` run was pointed at the
-  SAME shared `DATA_DIR`/`OUTPUT_DIR` each time (producing differently-month-named files into one
-  shared pair of folders, not one folder per month) -- set them to wherever your inputs live. (An
-  earlier version of this repo had three scripts -- `pool_persistence.py`, `consolidate_fragments.py`,
-  `presence_bookkeeping.py` -- with absolute `/home/claude/work/...`-style paths hardcoded despite
-  this claim; caught by external review and fixed. If you find another one, it's a bug, not an
-  exception to this rule.)
-
-## Known limitations
-
-- The model explains roughly 73-75% of the variance in venue-level mixing across the three
-  replicated months; the rest is unexplained, which is normal for social/behavioral data but
-  means "expected" is a statistical baseline, not a claim about what should happen at a given
-  venue.
-- The "less mixed than expected" outliers are consistently somewhat more statistically stable
-  than the "more mixed" ones across all four months.
-- Three of the four replication months (May-July 2026) are summer; a fourth, April 2026, was
-  added specifically to test whether one of the headline venues (a public beach) is a
-  warm-weather-specific draw rather than a year-round effect -- see the persistence bullet below
-  for the answer (it is: `I2`=96.3% for that venue, meaning most of its month-to-month movement is
-  real seasonal variation, not sampling noise). No fall/winter month has been tested yet.
-- **Device counts vs. real foot traffic**: `income_known_devices` measures how many visitors the
-  mobile-location panel captured and could confidently trace to a home neighborhood -- not how
-  many people actually visited. A venue showing 89 income-known devices in a month plausibly saw
-  far more real foot traffic; the panel only ever samples a fraction of it. That distinction
-  matters because a modest device count means the income-mix score rests on a thinner slice of a
-  venue's true visitor base, which makes it more sensitive to a handful of unusual devices --
-  regardless of how busy the place actually is. Many flagged venues sit just above the 50-device
-  eligibility floor, and that's why we treat individually-named small businesses as leads worth
-  on-the-ground verification rather than settled findings; the neighborhood- or corridor-level
-  pattern is the safer unit of analysis in most cases.
-- **Panel representativeness**: neither Dewey nor Veraset's own documentation discloses what
-  share of the population their location panel captures or how representative it is by
-  income, race, or age -- that isn't something this project can audit directly. (Veraset does
-  disclose panel *size* and rough geographic coverage -- roughly 70% of census block groups,
-  ~90% of populated ones, varying month to month, with the US panel averaging 24.1 million
-  devices so far in 2026, down from 50.1 million in 2024 -- but not its demographic skew.) The
-  closest available evidence on that skew is an independent, peer-reviewed analysis of
-  SafeGraph data (the same general category of commercial POI-visit data Veraset's product
-  descends from, though not an audit of this exact panel): Li, Z., Ning, H., Jing, F., & Lessani, M.N. (2024). "Understanding
-  the Bias of Mobile Location Data Across Spatial Scales and Over Time: A Comprehensive Analysis
-  of SafeGraph Data in the United States." *PLOS ONE*. It found households earning under $50k are
-  significantly underrepresented (most pronounced in the South and Midwest), the $50k-$100k band
-  is the best-represented income group, Hispanic populations are notably underrepresented in
-  several states, and representation of both low-income and minority populations is worse in
-  rural counties than urban ones. This doesn't tell us the size of the effect specifically in
-  NYC, and the direction of the resulting distortion is not uniform across venues -- it depends
-  on a venue's true composition, not a blanket "everything reads low." At a venue that is
-  genuinely used across income levels, undercounting the low end mostly shaves visibility off an
-  already-mixed crowd, so the observed score likely *understates* true mixing. At a venue whose
-  true visitor base is dominated by one lower-income group with only a thin overlay of other
-  visitors, the same undercounting can make that thin overlay look proportionally larger than it
-  is, manufacturing an appearance of mixing that may not be real. Practically: the "more mixed
-  than expected" finding for a place with independent, non-dataset evidence of broad, cross-class
-  use (Jacob Riis Beach's century of documented public, cross-class history) sits in the first,
-  lower-risk case; an individually-named small business flagged as surprisingly mixed with no
-  such outside corroboration sits in the second, higher-risk case, and is exactly the kind of
-  claim the eligibility-floor limitation above already says needs on-the-ground verification
-  before naming. The same mechanism cuts the other way for "less mixed than expected" findings:
-  undercounting low-income visitors tends to inflate apparent mixing at low-income-dominated
-  venues, which would make it *harder*, not easier, for a genuinely segregated venue to clear the
-  bar as an outlier -- consistent with the pattern already noted above that "less mixed" outliers
-  have been more statistically stable than "more mixed" ones across all three months.
 - **Cross-validation is now spatially blocked, which changed the reported numbers**: an earlier
   version of this pipeline validated with a random row-level 5-fold split. Because nearby venues'
   residuals are correlated (see "Location vs. category" below, r≈0.52-0.61), a random split let a
@@ -1394,225 +1238,8 @@ data licenses restrict redistribution even of aggregated results.
   a matching buffered rebuild hasn't been done. Neither changes the ADOPTED persistence/FDR
   numbers above, which already reflect the full buffered pipeline; both are secondary/diagnostic
   artifacts that would need their own rerun for internal consistency, not yet done as of this fix.
-- **`balance_score` is a robustness check, not independent confirmation**: an earlier draft of
-  this methodology treated a venue's also being extreme under `balance_score` as a third,
-  independent bar alongside bootstrap stability and cross-month replication. Directly checking
-  this: among venues flagged by `income_mixing_score`, the two metrics' residual z-scores
-  correlate at roughly 0.98. That's not independent evidence -- the two scores are overwhelmingly
-  tracking the same underlying signal, not catching different things. `balance_score` still has
-  value as a check that the primary score isn't an artifact of one particular target definition,
-  but it should not be described as a second, unrelated confirmation of a finding.
-- **Lingering/dwell measurement is not used in the headline scores**: `income_mixing_score`
-  and `balance_score` -- and every feature in the RandomForest model -- are built entirely
-  from visitor counts by income quintile; no dwell-time or "lingering" measure feeds into
-  either. A separate score family (`typical_dwell_mixing_score`, `dwell_balance_score`,
-  `shared_balance_score`, and the `shared_candidate` gate) was explored to check whether
-  headline venues also cleared a stricter, dwell-based bar, and almost none did (1.6% of
-  eligible venues clear `shared_candidate`; 74% of eligible venues have zero devices meeting
-  the lingering criterion in at least one income quintile). That's largely a measurement
-  artifact, not a behavioral finding: Veraset changed how a "visit" gets attributed in
-  mid-2024 (a single ping now qualifies, versus two pings ~4 minutes apart previously), and
-  dwell time now reads as zero for the large majority of visits nationally (74-80% per
-  Veraset's own documentation) -- not because visits got shorter, but because a single ping
-  can't establish a duration in the first place. The near-total failure of the dwell-based
-  family to clear its own bar reflects that measurement gap, not evidence that few venues
-  sustain an income-diverse crowd. Since these scores were never used to produce any reported
-  finding, this doesn't affect anything above -- it's documented here so the near-empty
-  `shared_candidate` column isn't mistaken for a result.
-- **Sensitive-location categories are absent, not just underrepresented -- but school PLAYGROUNDS
-  are a documented exception, and were missed by the original check**: Veraset has filtered
-  visits to health care facilities, places of worship, and shelters from its data since August
-  2022 for privacy reasons -- and, confirmed directly against the June 2026 file, K-12 schools
-  as well: searching all 92,168 venues for NAICS 6111 (Elementary and Secondary Schools) returned
-  zero matches, against dozens of colleges, tutoring centers, and specialty-instruction venues
-  that do appear. (One public school, PS 128M, slipped through mislabeled under the
-  college/university NAICS code -- a rare leak relative to that NAICS-based search, but see
-  below for why this check understates how many school-adjacent venues are actually present.)
-  That NAICS-6111 search is name-blind, though, and it misses a real, non-rare category:
-  searching by NAME instead turns up 142 distinct venues named "P.S. ###" (the standard NYC
-  public-school naming convention) across the 8 pooled periods. 141 of them are filed under
-  "Museums, Historical Sites, and Similar Institutions" -> "Nature Parks and Other Similar
-  Institutions," not any education NAICS code, which is why the NAICS-6111 search didn't catch
-  them. This is almost certainly NYC's Schoolyards to Playgrounds program: the public,
-  after-hours-accessible playground attached to a school building gets its own point-of-interest,
-  tagged as a park rather than a school, since it's the playground's foot traffic being measured,
-  not the school building's. These are a genuinely different thing from the school itself (no
-  instructional space, no enrolled-student data, open to the general public outside school
-  hours), so excluding them outright isn't obviously correct either -- but reporting "zero K-12
-  schools, one rare leak" without mentioning 141 school-adjacent playgrounds materially
-  undersold how present this category is. 28 of the 142 clear the ADOPTED FDR bar (`fdr_sig_05_hk`
-  in `consolidated_pooled_persistence_2026.csv`), skewing toward less-mixed-than-expected (18 of
-  28, vs. 10 more-mixed) -- plausibly because a schoolyard playground's visitors are weighted
-  toward its zoned attendance area in a way a general park isn't, though this dataset can't test
-  that mechanism directly. Any bullet or figure elsewhere in this README or the app that cites a
-  "P.S. ###"-named venue (e.g. a top-significant-venue table) should be read as a schoolyard
-  playground, not literally the school campus. This isn't a sampling gap that undercounts an
-  otherwise-present category for the health care/worship/shelter/true-school-building cases;
-  those venue types cannot appear in this analysis at all, regardless of how popular or
-  income-mixed they might be. That matters for how this project frames itself: Oldenburg's
-  original "third place" concept and Klinenberg's "social infrastructure" both treat
-  congregations and schools as central examples of places that foster cross-class contact, and
-  this dataset structurally cannot speak to either category (the schoolyard-playground exception
-  above is a genuinely different venue, not a loophole back into measuring the school itself). A
-  sensitive location nested inside
-  a larger one (a cafeteria inside a school, a gift shop inside a hospital) is removed along
-  with it too, which can make an otherwise-ordinary venue disappear for reasons unrelated to
-  its own category.
-- **Category reliability**: `top_category`/`sub_category` come from the location-data vendor and
-  aren't fully reliable -- see the "libraries under NAICS 712" note above for the general
-  pattern. We spot-checked every vendor-tagged "library" against NYC's official public library
-  locations (`NYC_Library_Locations.csv`, from NYC Open Data, combining the NYPL/BPL/Queens
-  Public Library systems -- see `verify_library_categories.py`) by nearest-neighbor distance.
-  One branch, Castle Hill, was mistagged as a grocery store and is now treated as a library in
-  any library-level figure. One vendor-tagged "library," Washington Square Library, sits ~260m
-  from the nearest real library point -- inside Washington Square Park itself rather than at a
-  library address -- and could not be confirmed as an actual library; it's excluded from the
-  libraries analysis rather than reported as a finding. Plain proximity matching is noisy in
-  dense blocks (lots of unrelated venues sit within a few dozen meters of any given building),
-  so this was a targeted check, not a wholesale recategorization, and shouldn't be read as
-  having validated every other category in the data.
-- **Location vs. category**: location predicts how mixed a venue reads far more than what kind
-  of business it is does. Nearest-neighbor spatial autocorrelation of the model's residuals (how
-  much more or less mixed a venue is than the model expects, after accounting for its category,
-  income, race, population density, and transit/tourist/chain-business context) comes out to
-  r≈0.52-0.61 depending on how many neighbors are averaged (R²≈0.27-0.37) -- a venue's "surprise"
-  score is strongly predicted just by its physical neighbors' surprise scores, independent of
-  category. Category itself explains far less: `top_category` (24 groups) accounts for under 1%
-  of the variance left in that residual once the model has already used it as an input, and only
-  about 2.9% of the raw, pre-model mixing score. In Cobble Hill specifically, an 11-venue cluster
-  of flagged businesses spanning several unrelated categories all cleared the surprise threshold
-  together, in the same direction -- a pattern that fits something about that stretch of blocks
-  much better than it fits anything the businesses have in common. This is also the motivation
-  for the spatially-smoothed local-income feature described above: averaging the income context
-  of nearby venues, not just a venue's own census block, is a direct test of whether some of this
-  spatial clustering is really just uncaptured neighborhood income context. Adding it modestly
-  reduced, but didn't eliminate, both the spatial autocorrelation and the Cobble Hill cluster's
-  average surprise score (about 9% smaller in absolute z-score terms). The practical takeaway
-  this project draws from all of this: a corridor-level or neighborhood-level pattern is real and
-  worth flagging, but pinning it on an individual named business is a much weaker claim than the
-  data supports, and isn't one this project intends to make.
 
-  Two checks were run to make sure this wasn't an artifact of the wrong level of categorization
-  or of the vendor's category labels themselves. First, granularity: category's explanatory power
-  was tested at three resolutions -- the pipeline's own coarse `encounter_type` grouping (3
-  buckets), the vendor's `top_category` (24 groups), and its `sub_category` (62 groups) -- and it
-  moves almost exactly the way you'd expect if the category signal is genuinely weak rather than
-  mismeasured: it collapses going coarser (`encounter_type` explains under 0.3% of raw variance)
-  and is essentially flat going finer (`top_category` and `sub_category` both sit around 2.9%).
-  If a more predictive category boundary existed at some level between these, finer categories
-  should have explained meaningfully more than coarser ones; instead the relationship saturates
-  almost immediately, which argues against "we haven't sliced business type finely enough" as the
-  explanation. Second, mislabeling specifically between public institutions and commercial
-  venues -- the two categories furthest apart in character, and the pairing most likely to
-  distort this finding if the vendor's tagging confused them. Cross-checking venue names against
-  category assignments found the crossover rate is low in both directions (0.7% of civic-tagged
-  venues have food/drink-sounding names, 0.08% of commercial-tagged venues have civic-sounding
-  names), and most of even those turned out to be correctly tagged businesses whose names are
-  simply misleading (Fraunces Tavern is genuinely a museum; Washington Market Park is genuinely a
-  park). Two real errors did surface -- Castle Hill Branch Library tagged as a grocery store
-  (already noted above) and Bar-Ilan University tagged as a drinking establishment, apparently
-  from automated tagging catching the substring "Bar" in the name -- both worth correcting, but
-  at roughly two confirmed errors across the full eligible universe, mislabeling isn't a
-  plausible explanation for category's weak showing overall. Taken together: business category,
-  checked at multiple resolutions and cross-referenced against name-based sanity checks,
-  consistently explains only a small share of why a venue reads as more or less mixed than
-  expected -- far less than location does. This isn't a measurement artifact; it's a real feature
-  of the data.
-- **POI fragmentation, now corrected with a general citywide pass rather than a one-off fix**: a
-  handful of physical locations are represented by more than one catalog entry sharing the same
-  footprint but different names -- most notably the Jacob Riis Park/beach complex in the
-  Rockaways. An earlier version of this section fixed that one case by hand; `consolidate_fragments.py`
-  now does this citywide and systematically, so the same correction applies everywhere it occurs,
-  not just where we happened to look. It groups venues by THREE conditions together: within 75ft
-  (~23m) of each other spatially, name-token Jaccard similarity >=0.4 after stripping stopwords
-  (including street-suffix words like "street"/"ave"/"blvd" -- added after an early version of
-  this check nearly merged "Knapp Street Pizza" with the unrelated "Knapp Street Bagel Cafe" on
-  shared street-name tokens alone) and normalizing a trailing possessive `'s` so "Lorenzo's"
-  tokenizes the same as "Lorenzo" (UPDATE, Note 9 -- see "Fragment-consolidation device dedup"
-  under Validation checks already run above: the vendor's own parent/child and shared-polygon
-  flags surfaced this as a real, if modest, apostrophe-driven near-miss gap), AND the same vendor
-  `top_category`. Run across the union of all 8 periods' eligible venues (34,943 placekeys -- this
-  grows each time a new period is folded in, since it's a union across periods, not a fixed catalog
-  size), this finds 275 fragment groups (554 placekeys merged down to 275 entities); 49 of those
-  groups are flagged separately as exact-name matches (e.g. two "Starbucks" entries, two "The
-  Salvation Army" entries) -- a real chain/franchise sitting twice in the same spot is plausible,
-  but so is a genuine chain having two nearby-but-distinct locations, so these 49 are listed in
-  `fragment_groups_report.csv` for a manual glance rather than auto-merged with full confidence.
-
-  Merging a confirmed fragment group sets its merged `income_mixing_score` as a device-count-
-  weighted average of each PRESENT fragment's OWN `income_mixing_score` that month (UPDATE, Note 6
-  -- see "The merged-group score's Jensen's-inequality asymmetry" above: an earlier version of this
-  pass instead took the entropy of the fragments' summed q1-q5 device counts, which is mechanically
-  biased upward relative to this by Jensen's inequality, for reasons unrelated to real mixing), and
-  sets its merged "expected" reference as the same device-count-weighted average of each fragment's
-  OWN already-fitted `expected_mixing_cv` -- a combination rule over existing fitted predictions,
-  explicitly NOT a full model refit on merged covariates, stated plainly as a real limit of the
-  quick-turnaround approach rather than overclaimed rigor. The merged entity then gets its own
-  visitor-sampling bootstrap (also updated for Note 6 to match this combination rule -- see above)
-  and is pooled across months exactly like any other venue (see the persistence bullet above).
-
-  For the Jacob Riis complex specifically: the correct group is 4 fragments -- "Riis Park Visitor
-  Center," "Jacob Riis Park," "The People's Beach at Jacob Riis Park," and a "Jacob Riis Beach"
-  entry that IS part of the real Rockaways cluster -- all within the 75ft threshold, same
-  category, name-Jaccard above 0.4. (The current pooled estimate -- `mu_hk`, CI, `q_bh_hk` -- is
-  reported in exactly one place, the "Jacob Riis Park / beach complex" bullet under "Persistent
-  across months" above, rather than repeated here where an earlier draft's copy had drifted out of
-  sync with it; see that bullet for the real numbers and every method-change caveat.) Critically,
-  this is NOT the same "Jacob Riis Beach" originally flagged in passing conversation as "tagged
-  Brooklyn instead of Queens, clearly a mis-assignment" -- that was a misreading of the data, not a
-  data bug. There is a genuinely separate, different "Jacob Riis Beach" catalog entry, 14.6km away
-  in Brooklyn (confirmed by haversine distance, a different `cbg_geoid`, a much smaller footprint,
-  and no spatial or name-similarity edge to the Rockaways group under this consolidation's rule),
-  which correctly stays its own unmerged singleton entity, pooling to a small positive effect that
-  does NOT clear the adopted FDR bar (see the "Separately..." paragraph right after that same
-  bullet above for its current numbers) -- entirely on its own, unrelated merits, and must not be
-  cited as part of, or against, the real Jacob Riis finding.
-- **Most observed venues never reach the model, and now there's a precise, per-venue-month
-  accounting of why**: `presence_bookkeeping.py` compares the FULL raw vendor export (88k-94k
-  venues/month, before ANY filtering) against what actually reaches the pooled persistence table,
-  for every consolidated entity and month, and assigns one of six statuses: `pooled`,
-  `present_ineligible` (under the 50-device floor), `present_eligible_excluded_by_category`,
-  `present_eligible_no_income_data`, `present_eligible_fragment_rescue_not_fitted`, or `absent`
-  (zero devices observed that month -- see the caveat below). Investigating an initially huge,
-  undifferentiated "present and eligible but not pooled" count (20,000+ venues/month) found it's
-  fully explained by three specific, now-documented mechanisms, not a mystery gap:
-  1. **The `encounter_type` category filter** (`build_features_2026_0X.py`, previously
-     undocumented at this level of detail): a venue only enters the model at all if its
-     `top_category` falls into `public_civic`/`commercial_social`/`personal_social` --
-     categories like auto dealers, gas stations, contractors, and most retail unrelated to
-     public/social space (`mobility`/`work_private`/`other`) are excluded regardless of device
-     count, before the 50-device floor is even applied. This is a real, intentional design
-     choice -- not a bug -- but it means the ~27,000-30,000-establishment universe this project
-     reports is restricted to specific encounter categories by construction, not simply "every
-     actively-visited NYC establishment," and that should be stated plainly wherever that
-     establishment count is cited (see the pitch document). Accounts for ~96% of the gap
-     (20,730-21,908 venues/month, varying slightly by month).
-  2. **CBG-income match failure**: a venue's spatial geocode to a Census block group can succeed
-     while that specific block group still has no income record at all in the ACS extract --
-     consistent with mostly-unpopulated block groups (parks, cemeteries, industrial land).
-     Accounts for the remaining ~4% (878-1,017 venues/month).
-  3. **Fragment-rescue groups that clear the combined floor but were never individually fitted**:
-     a handful of consolidation groups (8 venue-months total, across all four months, all 2-fragment
-     groups) where the COMBINED income-known-device count clears the 50-device floor but neither
-     individual fragment did on its own in the ORIGINAL (pre-consolidation) pipeline run -- so
-     neither fragment ever got its own `expected_mixing_cv` fit that month, and the merge step
-     (a weighted average of fragments' own fitted predictions, see POI fragmentation above) has
-     nothing to combine. These are correctly-identified "rescued" cases the pipeline still can't
-     pool, not a new unexplained mechanism; after separating out all three mechanisms above, the
-     residual `present_eligible_unexplained` status is confirmed at exactly zero in every month --
-     i.e., nothing is left over that these three don't account for.
-
-  Stated caveat, carried over from the module's own docstring: the raw vendor export itself
-  requires >=1 observed device to produce a row at all, so "absent" here means "zero devices
-  observed that month," not necessarily "not a real place that could have been visited" --
-  distinguishing those two would need the full places catalog (not part of this pipeline), and
-  that gap is flagged rather than quietly elided. Separately, this same bookkeeping surfaced a
-  related, structural limitation worth stating plainly: fragment consolidation (see POI
-  fragmentation above) runs on `model_ready`, which is already filtered to individually-eligible
-  venues, so case 3 above (fragment-rescue) is a genuine, unresolved gap in the current pipeline,
-  not fully fixed by consolidation alone -- quantified here rather than left as an assumption.
-
-## Pre-specified criteria for adding a new month (locked 2026-10-03, before March)
+### Pre-specified criteria for adding a new month (locked 2026-10-03, before March)
 
 This project runs discovery and confirmation as two separate steps, and this section exists so
 the confirmation step's rule is written down and dated BEFORE the next month of data (March
@@ -1667,9 +1294,3 @@ this down now is so that kind of change is visible rather than quietly absorbed 
   estimate had been implemented backwards (the bootstrap mean standing in for the observed
   residual, which is a biased estimator of it -- see Known limitations). Corrected to the version
   recorded above. Flagged here rather than quietly fixed, exactly per this section's own rule.
-
-## Environment
-
-Python 3 with `pandas`, `numpy`, `scikit-learn`, `duckdb`, and `pyarrow` (for the raw-parquet
-steps in the notebook only — the standalone `.py` scripts only need CSV/pickle I/O plus
-`pandas`/`numpy`/`scikit-learn`).
