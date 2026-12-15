@@ -1,0 +1,50 @@
+name: Check interactive map
+
+on:
+  schedule:
+    - cron: '17 13 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/check-map.yml']
+
+permissions: {}
+
+jobs:
+  smoke-test:
+    if: github.repository == 'melaniedieg/nyc-mixing' && github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check the public map linked in the README
+        shell: bash
+        run: |
+          set -euo pipefail
+          app=https://mdieg-nyc-inc-mixing.hf.space
+          info=https://huggingface.co/api/spaces/mdieg/nyc-inc-mixing
+          get() {
+            curl --fail --silent --show-error --connect-timeout 8 --max-time 20 "$1"
+          }
+
+          # Respect manual pauses and avoid waking billable hardware.
+          runtime=$(get "$info" | jq -e '.runtime')
+          if ! jq -e '
+            .stage != "PAUSED" and
+            (.hardware.requested // .hardware.current) == "cpu-basic" and
+            (.hardware.current // "cpu-basic") == "cpu-basic"
+          ' <<< "$runtime" >/dev/null; then
+            echo "Skipping map check: Space paused or free CPU hardware unconfirmed."
+            exit 0
+          fi
+
+          # A sleeping Space may take a little while to serve Streamlit.
+          for attempt in 1 2 3 4; do
+            if page=$(get "$app/") && grep -q 'id="root"' <<< "$page" &&
+               health=$(get "$app/_stcore/health") && [[ "$health" == ok ]]; then
+              echo "Map page and Streamlit health check passed."
+              exit 0
+            fi
+            if [[ "$attempt" != 4 ]]; then sleep 20; fi
+          done
+          echo "::error::The public map did not serve a healthy Streamlit page."
+          exit 1
